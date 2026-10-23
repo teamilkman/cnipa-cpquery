@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """cpquery 专利审查档案下载流水线 — API请求方案(页面内fetch并发,无点击)
 
-在接管Chrome的详情页上下文内直接 fetch 系统API:瑞数防护由浏览器自身
-的hook自动附加动态参数,无需任何点击/滚动。单份文档0.1-2秒。
+在接管Chrome的页面上下文内(首页或详情页均可,实测等效)直接 fetch 系统API:
+瑞数防护由浏览器自身的hook自动附加动态参数,无需任何点击/滚动。单份文档0.1-2秒。
 
 用法:
   python cpquery_pipeline.py <申请号[,申请号2...]> <输出根目录>          # 全量下载
   python cpquery_pipeline.py <申请号> <根目录> --only oa,claims        # 按类型缩小
+  python cpquery_pipeline.py <申请号> <根目录> --skip-existing         # 只补缺失(可重入)
          可选类型: oa(审查意见/驳回通知) claims(权利要求书) decision(无效/决定书)
 
 流程(每案件):
-  1. search() 打开detail页(种下案件会话,之后全走API)
+  1. search() 打开detail页;详情页不可用(空白/超时)时回退首页API上下文,
+     用 publicSearch 确认案件存在后继续
   2. 清单API拿各文件条目的 rid/ds/wenjiandm(见 MENU_EPS)
   3. 每条目: fetch-file-infos 拿签名页清单 -> 并发 fetch-file 取页
      (base64回传Python侧落盘)
@@ -28,7 +30,16 @@ import sys, os, time, json, base64, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.stdout.reconfigure(encoding='utf-8')
 
-from cpquery_dl import get_page, search, close_dialogs, BASE
+from cpquery_dl import (get_page, search, close_dialogs,
+                        usable_index_tab, public_search_count)
+
+# 910501: 系统侧无该文件(LOAD_FILE微服务异常),重试结果恒定,与瞬时拦截区分。
+# 作为哨兵返回给调用方,报告时单列,不计入“可重试失败”。
+class _Unavailable:
+    def __repr__(self):
+        return '系统无文件(910501)'
+
+UNAVAILABLE = _Unavailable()
 
 # 页面内POST任意清单API。响应一律先text()再解析:瑞数偶发拦截密集请求
 # 返回HTML,直接.json()会在JS里抛异常。
@@ -122,17 +133,17 @@ def api_post(tab, endpoint, body):
         return {'_raw': str(r)[:300]}
 
 
-def menu_api(tab, endpoint, body, tries=3):
-    """清单API带重试。拦截/异常响应(HTML、非200)重试,与download_doc_fast
-    同纪律: sleep 3即过。合法空列表(code=200且data=[])不重试——
+def menu_api(tab, endpoint, body, tries=12, wait=5):
+    """清单API带重试。拦截/异常响应(HTML、非200、空体)重试,与download_doc_fast
+    同纪律: sleep 5即过。合法空列表(code=200且data=[])不重试——
     无无效程序的专利菜单本来就可能为空。静默吞掉错误会让整类文书缺失
     (实测: sqwj被拦截时若无重试,'申请文件0条'整个类别被跳过)。"""
     for attempt in range(tries):
         r = api_post(tab, endpoint, body)
         if isinstance(r, dict) and r.get('code') == 200:
             return r
-        print(f'     !! 清单API异常(第{attempt+1}次): {str(r)[:100]}')
-        time.sleep(3)
+        print(f'     !! 清单API异常(第{attempt+1}/{tries}次): {str(r)[:100]}')
+        time.sleep(wait)
     return None  # 重试用尽:调用方按"清单获取失败"处理,勿当空列表
 
 
@@ -220,7 +231,8 @@ def download_doc_fast(tab, pat, rid, ds, wjdm, out_base, anjianbh=''):
         body['anjianbh'] = anjianbh
     for attempt in range(5):
         try:
-            r = tab.run_js(FETCH_DOC_JS, infos_ep, json.dumps(body))
+            # 页内取页有并发+重试,必须放宽run_js默认30秒超时,否则长文档被误判失败
+            r = tab.run_js(FETCH_DOC_JS, infos_ep, json.dumps(body), timeout=600)
         except Exception as ex:
             print(f'     !! JS异常(瑞数拦截?): {str(ex)[:120]}')
             time.sleep(3)
@@ -236,6 +248,10 @@ def download_doc_fast(tab, pat, rid, ds, wjdm, out_base, anjianbh=''):
             time.sleep(3)
             continue
         if isinstance(pages, dict):
+            # 910501是系统侧确无该文件,重试结果恒定——单独归类,勿当瞬时拦截空转
+            if pages.get('code') == 910501:
+                print('     !! 910501 系统无文件(LOAD_FILE微服务异常),重试无意义')
+                return UNAVAILABLE
             # {_raw: html} 或 {code: xxx} 类错误对象。
             # 空体响应(empty:true,形如'\r\n\r\n\r\n')与HTML拦截不同:实测同参数
             # 隔段时间重发即可成功,属瞬时拦截——多等几秒。
@@ -291,74 +307,101 @@ def normalize_pat_no(pat_raw):
 
 
 def search_with_retry(pat, tries=2):
-    """search失败(0结果)时刷新主页重试一次。
-    已实测: 主页tab的弹框/输入残留会导致偶发0结果(同号码手动查正常),
-    刷新主页面后重查即恢复。"""
+    """search内部已连续触发查询14次(搜索接口被拦时前端渲染0条);这里再给2轮,
+    每轮前重载首页以换一套防护参数。"""
     for i in range(tries):
         if search(pat):
             return True
-        print(f'  检索0结果(第{i+1}次), 刷新主页重试...')
-        p = get_page()
-        tab = None
-        for t in p.get_tabs():
-            if 'chinesepatent' in t.url:
-                tab = t
-                break
+        print(f'  检索未出详情页(第{i+1}轮), 重载首页后重试...')
+        tab = usable_index_tab(get_page())
         if tab is not None:
-            tab.get(f'{BASE}/chinesepatent/index')
-            time.sleep(6)
             close_dialogs(tab)
     return False
 
 
-def run_case(pat_raw, root, only_keys=None):
+def open_case_context(p, pat):
+    """返回可用的API上下文tab:优先详情页并校验正文含申请号(防缓存上案件树数据);
+    详情页拿不到(空白/超时)时回退首页,用publicSearch确认案件存在后继续。"""
+    try:
+        tabs = [t for t in p.get_tabs() if '/detail/' in (t.url or '')]
+    except Exception:
+        tabs = []
+    if tabs:
+        tab = tabs[-1]
+        try:
+            tab.refresh()
+            time.sleep(6)
+            close_dialogs(tab)
+            shown = tab.run_js(
+                'return document.body.innerText.includes(arguments[0]) ? arguments[0] : "";',
+                pat) or ''
+            if shown:
+                print('申请号校验通过(详情页)')
+                return tab
+            print(f'!! 详情页正文不含 {pat}(可能是上案件缓存或空白页)')
+        except Exception as ex:
+            print('!! 详情页异常:', str(ex)[:80])
+        for t in tabs:
+            try:
+                t.close()
+            except Exception:
+                pass
+    print('回退首页API上下文(详情页不可用)')
+    tab = usable_index_tab(p)
+    if tab is None:
+        print('!! 首页也不可用: 检查登录态或重跑 launch/login')
+        return None
+    total, name = public_search_count(tab, pat, tries=10)
+    if total is None:
+        print('!! publicSearch 持续被拦截,无法确认案件')
+        return None
+    if not total:
+        print('!! publicSearch 确认: 该申请号不存在')
+        return None
+    print(f'首页上下文校验通过: {name or pat}')
+    return tab
+
+
+def run_case(pat_raw, root, only_keys=None, skip_existing=False):
     # 统一规范化为13位无点格式:去CN前缀/点号;12位缺校验位时自动补算
     pat = normalize_pat_no(pat_raw)
     print(f'========== {pat} ==========')
     p = get_page()
     # 先清掉所有旧detail标签:防止search新开的页与旧案件页混淆
-    for t in [t for t in p.get_tabs() if '/detail/' in t.url]:
+    for t in [t for t in p.get_tabs() if '/detail/' in (t.url or '')]:
         try:
             t.close()
         except Exception:
             pass
     time.sleep(1)
     if not search_with_retry(pat):
-        print('检索失败: 检查申请号或登录态')
+        print('检索未出详情页, 尝试首页API上下文...')
+    tab = open_case_context(p, pat)
+    if tab is None:
         return
-    tabs = [t for t in p.get_tabs() if '/detail/' in t.url]
-    if not tabs:
-        print('详情页未打开')
-        return
-    tab = tabs[-1]
-    tab.refresh()
-    time.sleep(6)
-    close_dialogs(tab)
-
-    # 校验详情页确实是本案件(防止缓存到上案件的树数据)
-    shown = (tab.run_js(
-        'return document.body.innerText.includes(arguments[0]) ? arguments[0] : "";',
-        pat) or '')
-    if not shown:
-        print(f'!! 申请号校验失败: 页面不含 {pat}')
-        return
-    print('申请号校验通过')
 
     case_dir = os.path.join(root, pat)
     os.makedirs(case_dir, exist_ok=True)
     dl_log = []
-    used_out_bases = set()
+    unavailable = []
+    stem_counts = {}
 
-    def unique_out_base(prefix, name):
-        """保留同名条目，避免同一日期/名称的重复文书互相覆盖。"""
-        base = os.path.join(case_dir, safe(format_output_stem(prefix, name)))
-        candidate = base
-        index = 2
-        while candidate in used_out_bases:
-            candidate = f'{base}_{index}'
-            index += 1
-        used_out_bases.add(candidate)
-        return candidate
+    def out_base_for(prefix, name):
+        """同一菜单内同名条目按出现顺序命名: 名称、名称_2、名称_3…,
+        与磁盘已有文件一一对应,便于 --skip-existing 精确判断而不产生副本。"""
+        stem = safe(format_output_stem(prefix, name))
+        k = stem_counts.get(stem, 0) + 1
+        stem_counts[stem] = k
+        return os.path.join(case_dir, stem if k == 1 else f'{stem}_{k}')
+
+    def already_done(base):
+        """已有对应PDF。页数会因重试变化,故按 `前缀_数字页.pdf` 匹配,
+        但不匹配 `前缀_2_3页.pdf`(那是同名第2条)。"""
+        import glob as _glob
+        d, stem = os.path.split(base)
+        pat_re = re.compile(r'^' + re.escape(stem) + r'_\d+页\.pdf$')
+        return any(pat_re.match(os.path.basename(f))
+                   for f in _glob.glob(os.path.join(d, '*.pdf')))
 
     def dl_all(items, prefix, flt=None):
         for it in items:
@@ -369,10 +412,16 @@ def run_case(pat_raw, root, only_keys=None):
             rid, ds, wjdm = ad.get('rid'), ad.get('ds'), ad.get('wenjiandm')
             if not (rid and ds and wjdm):
                 continue  # 无rid的父节点(如无效案号)跳过
-            out_base = unique_out_base(prefix, name)
+            out_base = out_base_for(prefix, name)
+            if skip_existing and already_done(out_base):
+                print(f'  = [{prefix}] {name}: 已有,跳过')
+                continue
             t0 = time.time()
             saved = download_doc_fast(tab, pat, rid, ds, wjdm, out_base)
-            if saved:
+            if saved is UNAVAILABLE:
+                print(f'  ! [{prefix}] {name}: 系统无文件(910501)')
+                unavailable.append((prefix, name))
+            elif saved:
                 print(f'  [{prefix}] {name}: {len(saved)}页 ({time.time()-t0:.1f}s)')
                 dl_log.append((prefix, name, len(saved)))
             else:
@@ -438,36 +487,55 @@ def run_case(pat_raw, root, only_keys=None):
             if not d.get('rid'):
                 print(f'  [{prefix}] {name}: 无rid,跳过')
                 continue
-            out_base = unique_out_base(prefix, name)
+            out_base = out_base_for(prefix, name)
+            if skip_existing and already_done(out_base):
+                print(f'  = [{prefix}] {name}: 已有,跳过')
+                continue
             saved = download_doc_fast(tab, pat, d['rid'], d.get('ds', 'SCJD_TZS'),
                                       d.get('wenjiandm', '100000'), out_base,
                                       anjianbh=anjian)
-            if saved:
+            if saved is UNAVAILABLE:
+                print(f'  ! [{prefix}] {name}: 系统无文件(910501)')
+                unavailable.append((prefix, name))
+            elif saved:
                 print(f'  [{prefix}] {name}: {len(saved)}页')
                 dl_log.append((prefix, name, len(saved)))
             else:
                 print(f'  [{prefix}] {name}: !! 下载失败(重试用尽)——决定书是否未公开须人工确认')
 
     print(f'---- {pat} 完成: {len(dl_log)}份 ----')
+    if unavailable:
+        print(f'     系统无文件(910501) {len(unavailable)} 条(重试无意义,报告中单列):')
+        for prefix, name in unavailable:
+            print(f'       [{prefix}] {name}')
 
 
 def main():
-    argv = [a for a in sys.argv[1:] if not a.startswith('--')]
-    if len(argv) < 2:
+    raw = sys.argv[1:]
+    only_keys, skip_existing, positional = None, False, []
+    i = 0
+    while i < len(raw):
+        a = raw[i]
+        if a == '--skip-existing':
+            skip_existing = True
+        elif a == '--only':
+            if i + 1 < len(raw):
+                only_keys = [k.strip() for k in raw[i + 1].split(',') if k.strip()]
+                i += 1
+        elif a.startswith('--only='):
+            only_keys = [k.strip() for k in a.split('=', 1)[1].split(',') if k.strip()]
+        else:
+            positional.append(a)
+        i += 1
+    if len(positional) < 2:
         print(__doc__)
-        print('用法: cpquery_pipeline.py <申请号,...> <输出根目录> [--only oa,claims,decision]')
+        print('用法: cpquery_pipeline.py <申请号,...> <输出根目录> [--only oa,claims,decision] [--skip-existing]')
         return
-    only_keys = None
-    for a in sys.argv[1:]:
-        if a.startswith('--only'):
-            val = a.split('=', 1)[1] if '=' in a else sys.argv[sys.argv.index(a) + 1]
-            only_keys = [k.strip() for k in val.split(',') if k.strip()]
-            break
-    root = argv[-1]
+    root = positional[-1]
     os.makedirs(root, exist_ok=True)
-    for pat in argv[0].split(','):
+    for pat in positional[0].split(','):
         try:
-            run_case(pat, root, only_keys)
+            run_case(pat, root, only_keys, skip_existing)
         except Exception as ex:
             print(f'!! {pat} 异常: {ex}')
 
